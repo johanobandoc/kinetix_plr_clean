@@ -182,8 +182,10 @@ class ActorCriticTransformer(nn.Module):
     @nn.compact
     def __call__(self, hidden, x):
         if self.activation == "relu":
+            print("=== Using relu activation ===")
             activation = nn.relu
         else:
+            print("=== Using tanh activation ===")
             activation = nn.tanh
 
         og_obs, dones = x

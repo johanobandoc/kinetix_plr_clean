@@ -7,6 +7,7 @@ from typing import Tuple
 import chex
 import hydra
 import jax
+
 import jax.numpy as jnp
 import numpy as np
 import optax
@@ -44,6 +45,7 @@ from kinetix.util import (
     sample_trajectories_and_learn,
     save_model,
 )
+from jax import disable_jit
 
 os.environ["WANDB_DISABLE_SERVICE"] = "True"
 
@@ -103,6 +105,7 @@ class TrainState(BaseTrainState):
     replay_last_rollout_batch: chex.ArrayTree = struct.field(pytree_node=True)
     mutation_last_rollout_batch: chex.ArrayTree = struct.field(pytree_node=True)
 
+    params_init: core.FrozenDict[str, chex.ArrayTree] = struct.field(pytree_node=True)
 
 # region PPO helper functions
 
@@ -282,8 +285,16 @@ def main(config=None):
             "loss/total_loss": jnp.mean(stats["losses"][0]),
             "loss/value_loss": jnp.mean(stats["losses"][1][0]),
             "loss/policy_loss": jnp.mean(stats["losses"][1][1]),
-            "loss/entropy_loss": jnp.mean(stats["losses"][1][2]),
+            "loss/entropy_loss": jnp.mean(stats["losses"][1][2]), # policy entropy
         }
+
+        log_dict["ppo/approx_kl"] = jnp.mean(stats["losses"][1][3])
+        log_dict["ppo/clip_frac"] = jnp.mean(stats["losses"][1][4])
+        log_dict["ppo/ratio_mean"] = jnp.mean(stats["losses"][1][5])
+        log_dict["ppo/ratio_p95"] = jnp.mean(stats["losses"][1][6])
+        log_dict["ppo/excess_ratio"] = jnp.mean(stats["losses"][1][7])
+        
+
         time_prev = time_now
 
         # evaluation performance
@@ -293,6 +304,15 @@ def main(config=None):
         log_dict.update({"eval/mean_eval_learnability": stats["eval_learn"].mean()})
         log_dict.update({"eval/mean_eval_solve_rate": stats["eval_solves"].mean()})
         log_dict.update({"eval/mean_eval_eplen": stats["eval_ep_lengths"].mean()})
+        log_dict.update({
+            "opt/grad_global_norm": stats["opt/grad_global_norm"],
+            "opt/param_global_norm": stats["opt/param_global_norm"],
+            "opt/update_global_norm": stats["opt/update_global_norm"],
+            "opt/update_to_param": stats["opt/update_to_param"],
+            "opt/weight_mag": stats["opt/weight_mag"],
+            "opt/weight_diff_from_init": stats["opt/weight_diff_from_init"],
+        })
+
         for i in range(config["num_eval_levels"]):
             log_dict[f"eval_avg_return/{config['eval_levels'][i]}"] = returns[i]
             log_dict[f"eval_avg_learnability/{config['eval_levels'][i]}"] = stats["eval_learn"][i]
@@ -313,9 +333,9 @@ def main(config=None):
         log_dict.update(_aggregate_per_size(stats["eval_solves"], "eval_aggregate/solve_rate"))
 
         if config["EVAL_ON_SAMPLED"]:
-            log_dict.update({"eval/mean_eval_return_sampled": stats["eval_dr_returns"].mean()})
-            log_dict.update({"eval/mean_eval_solve_rate_sampled": stats["eval_dr_solve_rates"].mean()})
-            log_dict.update({"eval/mean_eval_eplen_sampled": stats["eval_dr_eplen"].mean()})
+            log_dict.update({"eval/mean_eval_return_sampled": stats["eval/mean_eval_return_sampled"].mean()})
+            log_dict.update({"eval/mean_eval_solve_rate_sampled": stats["eval/mean_eval_solve_sampled"].mean()})
+            log_dict.update({"eval/mean_eval_eplen_sampled": stats["eval/mean_eval_eplen_sampled"].mean()})
 
         # level sampler
         log_dict.update(train_state_info["log"])
@@ -404,8 +424,220 @@ def main(config=None):
                     }
                 )
 
+        # bring repr metrics into log_dict
+        for k, v in stats.items():
+            if k.startswith("repr_metrics/"):
+                log_dict[k] = v
+
+        def _to_py(x):
+            if isinstance(x, (jax.Array, jnp.ndarray)) and getattr(x, "shape", None) == ():
+                return float(x)
+            return x
+
+        log_dict = {k: _to_py(v) for k, v in log_dict.items()}
         wandb.log(log_dict)
 
+    def _flatten_tb(x):
+        # x: (T, B, D) -> (T*B, D)
+        return x.reshape((-1, x.shape[-1]))
+
+
+    # import jax
+    # import jax.numpy as jnp
+
+    def _fixed_size_subsample(E, maxN):
+        """
+        E: (N, D) where N may be dynamic under jit.
+        Returns:
+        out:  (maxN, D)  (always static)
+        mask: (maxN,)    True where valid
+        """
+        N = E.shape[0]
+        D = E.shape[1]
+
+        # Pad with maxN zeros so we can always take a static slice of length maxN.
+        pad = jnp.zeros((maxN, D), dtype=E.dtype)
+        E2 = jnp.concatenate([E, pad], axis=0)          # (N+maxN, D)
+
+        out = jax.lax.dynamic_slice(E2, (0, 0), (maxN, D))   # static (maxN, D)
+        mask = jnp.arange(maxN) < N
+        return out, mask
+
+
+
+    def effective_rank_from_embeddings(E, mask, eps=1e-8):
+        w = mask.astype(E.dtype)[:, None]            # (maxN,1)
+        denom = jnp.sum(w) + eps
+
+        mu = jnp.sum(E * w, axis=0, keepdims=True) / denom
+        E0 = (E - mu) * w
+
+        C = (E0.T @ E0) / denom                      # (D,D)
+        evals = jnp.linalg.eigvalsh(C)
+        evals = jnp.clip(evals, a_min=0.0)
+        p = evals / (jnp.sum(evals) + eps)
+        H = -jnp.sum(p * jnp.log(p + eps))
+        erank = jnp.exp(H)
+        top1 = jnp.max(evals) / (jnp.sum(evals) + eps)
+        return erank, top1
+
+
+    # def dormancy_metrics(E, mask, eps=1e-8, rel_tau=0.2): #0.05
+    #     w = mask.astype(E.dtype)[:, None]
+    #     denom = jnp.sum(w) + eps
+    #     act = jnp.sum(jnp.abs(E) * w, axis=0) / denom   # (D,)
+
+    #     #max_act = jnp.max(act) + eps
+    #     # Dormant: dimensions with activation < rel_tau * max_activation
+    #     #dormant = act < (rel_tau * max_act)
+
+    #     mean_act = jnp.mean(act) + eps
+    #     dormant = act < (rel_tau * mean_act)
+    #     dorm_frac = jnp.mean(dormant.astype(jnp.float32)
+
+    #     import pdb; pdb.set_trace()
+    #     return dorm_frac, mean_act, jnp.std(act)
+
+
+    import numpy as np, pdb
+
+    def _breakpoint(act, mean_act, rel_thr, abs_thr, dorm_frac_rel, dorm_frac_abs, act_std):
+        act = np.array(act)
+        print(
+            "\n[dormancy breakpoint]"
+            f" mean_act={float(mean_act):.6f}"
+            f" rel_thr={float(rel_thr):.6f}"
+            f" abs_thr={float(abs_thr):.6f}"
+            f" dorm_rel={float(dorm_frac_rel):.4f}"
+            f" dorm_abs={float(dorm_frac_abs):.4f}"
+            f" std={float(act_std):.6f}"
+        )
+        print("act[:20] =", act[:20])
+        pdb.set_trace()
+
+    # def dormancy_metrics(E, mask, eps=1e-8, rel_tau=0.2, abs_thr=0.1):
+    #     return dorm_frac_rel, dorm_frac_abs, mean_act, act_std, rel_thr
+    
+    def tanh_dormancy_metrics(E, mask, *, sat_eps=1e-2, tau=0.95, eps=1e-8):
+        """
+        Dormancy for tanh = saturated most of the time.
+        E:    (maxN, D) activations after tanh (range ~[-1, 1])
+        mask: (maxN,) boolean valid rows
+
+        sat_rate[d] = fraction of valid samples with |E| >= 1 - sat_eps
+        dormant[d]  = sat_rate[d] > tau
+        """
+        valid = mask.astype(jnp.float32)[:, None]              # (maxN,1)
+        denom = jnp.sum(valid) + eps
+
+        saturated = (jnp.abs(E) >= (1.0 - sat_eps)).astype(jnp.float32)  # (maxN,D)
+        sat_rate = jnp.sum(saturated * valid, axis=0) / denom            # (D,)
+
+        dorm = (sat_rate > tau).astype(jnp.float32)
+        dorm_frac = jnp.mean(dorm)
+
+        # Optional extra stats for debugging/plots
+        sat_rate_mean = jnp.mean(sat_rate)
+        sat_rate_p95 = jnp.quantile(sat_rate, 0.95)
+        return dorm_frac, sat_rate_mean, sat_rate_p95
+
+
+
+    def sparsity_metrics(E, mask, near0=1e-3):
+        w = mask.astype(E.dtype)[:, None]
+        denom = jnp.sum(w) + 1e-8
+        return jnp.sum((jnp.abs(E) < near0).astype(jnp.float32) * w) / denom
+
+    # def effective_rank_from_embeddings(E, eps=1e-8):
+    #     # E: (N, D)
+    #     E0 = E - jnp.mean(E, axis=0, keepdims=True)
+    #     C = (E0.T @ E0) / (E0.shape[0] + eps)  # (D,D)
+    #     evals = jnp.linalg.eigvalsh(C)
+    #     evals = jnp.clip(evals, a_min=0.0)
+    #     p = evals / (jnp.sum(evals) + eps)
+    #     H = -jnp.sum(p * jnp.log(p + eps))
+    #     erank = jnp.exp(H)
+    #     top1 = jnp.max(evals) / (jnp.sum(evals) + eps)
+    #     return erank, top1
+
+    # def dormancy_metrics(E, eps=1e-8, rel_tau=0.05):
+    #     # E: (N, D)
+    #     act = jnp.mean(jnp.abs(E), axis=0)  # (D,)
+    #     mean_act = jnp.mean(act) + eps
+    #     dormant = act < (rel_tau * mean_act)
+    #     dorm_frac = jnp.mean(dormant.astype(jnp.float32))
+    #     return dorm_frac, mean_act, jnp.std(act)
+
+    # def sparsity_metrics(E, near0=1e-3):
+    #     # E: (N, D)
+    #     return jnp.mean((jnp.abs(E) < near0).astype(jnp.float32))
+
+    def compute_repr_metrics_from_rollout(reprs):
+        """
+        reprs is a dict with keys like:
+        "repr/post_transformer": (T,B,D)
+        "repr/post_rnn": (T,B,D)
+        "repr/actor_mlp": (T,B,H)
+        "repr/critic_mlp": (T,B,H)
+        """
+        out = {}
+        # import pdb; pdb.set_trace()
+        # (TB, D) = (256256, 128) = (65536, 128)
+        # T = 256 → number of time steps in the rollout (sequence length) -> num_steps * outer_rollout_steps -> 256.
+        # B = 256 → batch size = number of parallel envs (and agents if you had >1).
+        # D = 128 → embedding/hidden dimension of that representation stream (the feature width of those layers).
+        for k in ["repr/post_transformer", "repr/post_rnn", "repr/actor_mlp", "repr/critic_mlp"]:
+            if k not in reprs:
+                continue
+            X = reprs[k]                      # (T,B,D)
+            # E = _flatten_tb(X)                # (N,D)
+
+            # # subsample for speed if hugec
+            # N = E.shape[0]
+            # maxN = 2048
+            # E = jax.lax.cond(
+            #     N > maxN,
+            #     lambda e: e[:maxN],
+            #     lambda e: e,
+            #     E,
+            # )
+            E = _flatten_tb(X)          # (N,D)
+            maxN = 2048
+            E, mask = _fixed_size_subsample(E, maxN)
+
+            # erank, top1 = effective_rank_from_embeddings(E)
+            # dorm, act_mean, act_std = dormancy_metrics(E)
+            # near0 = sparsity_metrics(E)
+            erank, top1 = effective_rank_from_embeddings(E, mask)
+            # dorm, act_mean, act_std = dormancy_metrics(E, mask)
+            # near0 = sparsity_metrics(E, mask)
+
+            # prefix = k.replace("repr/", "repr_metrics/")
+            # out[f"{prefix}/effective_rank"] = erank
+            # out[f"{prefix}/top1_eig_ratio"] = top1
+            # out[f"{prefix}/dormancy_frac"] = dorm
+            # out[f"{prefix}/act_mean"] = act_mean
+            # out[f"{prefix}/act_std"] = act_std
+            # out[f"{prefix}/near0_frac"] = near0
+
+            #dorm_rel, dorm_abs, act_mean, act_std, rel_thr = dormancy_metrics(E, mask)
+            dorm_frac, sat_mean, sat_p95 = tanh_dormancy_metrics(E, mask, sat_eps=1e-2, tau=0.95)
+            prefix = k.replace("repr/", "repr_metrics/")
+
+            out[f"{prefix}/effective_rank"] = erank
+            out[f"{prefix}/top1_eig_ratio"] = top1
+
+            # tanh dormancy (saturation)
+            out[f"{prefix}/tanh_dormancy_frac"] = dorm_frac
+            out[f"{prefix}/tanh_sat_rate_mean"] = sat_mean
+            out[f"{prefix}/tanh_sat_rate_p95"] = sat_p95
+
+            # keep near0 if you want, but it's NOT dormancy for tanh
+            near0 = sparsity_metrics(E, mask)
+            out[f"{prefix}/near0_frac"] = near0
+        return out
+
+    
     def get_all_metrics(
         rng,
         losses,
@@ -416,7 +648,37 @@ def main(config=None):
         grads,
         all_ued_scores,
         new_levels,
+        train_state,
+        values,
+        targets,
+        advantages,
+        reprs
     ):
+        
+        # -----------------------------
+        # Helper: unpack opt metrics
+        # -----------------------------
+        def unpack_opt_metrics(grads_obj):
+            # Case 1: already a dict
+            if isinstance(grads_obj, dict):
+                return (
+                    grads_obj["grad_norm"],
+                    grads_obj["param_norm"],
+                    grads_obj["update_norm"],
+                    grads_obj["update_to_param"],
+                )
+
+            # Case 2: legacy packed array (..., 4)
+            if isinstance(grads_obj, (jax.Array, jnp.ndarray)) and grads_obj.shape[-1] == 4:
+                return grads_obj[..., 0], grads_obj[..., 1], grads_obj[..., 2], grads_obj[..., 3]
+
+            # Case 3: tuple/list. assume last 4 are the opt metrics
+            if isinstance(grads_obj, (tuple, list)) and len(grads_obj) >= 4:
+                g4 = grads_obj[-4:]
+                return tuple(jnp.asarray(x) for x in g4)
+
+            raise TypeError(f"Don't know how to unpack `grads` of type={type(grads_obj)}")
+
         noop_returns, noop_len, noop_success, random_returns, random_lens, random_success = no_op_and_random_rollout(
             env,
             env_params,
@@ -426,6 +688,9 @@ def main(config=None):
             config["num_train_envs"],
             config["num_steps"] * config["outer_rollout_steps"],
         )
+
+        grad_gn, param_gn, update_gn, update_to_param = unpack_opt_metrics(grads)
+
         metrics = (
             {
                 "losses": jax.tree.map(lambda x: x.mean(), losses),
@@ -436,7 +701,6 @@ def main(config=None):
                 "episode_return": (info["returned_episode_returns"] * dones).sum() / jnp.maximum(1, dones.sum()),
                 "episode_return_v2": (info["returned_episode_returns"] * info["returned_episode"]).sum()
                 / jnp.maximum(1, info["returned_episode"].sum()),
-                "grad_norms": grads.mean(),
                 "noop_returns": noop_returns,
                 "noop_eplen": noop_len,
                 "noop_success": noop_success,
@@ -445,10 +709,49 @@ def main(config=None):
                 "random_success": random_success,
                 "returned_episode_solved": (info["returned_episode_solved"] * dones).sum()
                 / jnp.maximum(1, dones.sum()),
+                "opt/grad_global_norm": jnp.mean(grad_gn),
+                "opt/param_global_norm": jnp.mean(param_gn),
+                "opt/update_global_norm": jnp.mean(update_gn),
+                "opt/update_to_param": jnp.mean(update_to_param),
             }
             | get_level_complexity_metrics(new_levels, static_env_params)
             | get_ued_score_metrics(all_ued_scores)
         )
+
+        def tree_l2(pytree):
+            leaves = jax.tree_util.tree_leaves(pytree)
+            return jnp.sqrt(sum([jnp.sum(x * x) for x in leaves]))
+
+        param_norm = tree_l2(train_state.params)
+        diff = jax.tree.map(lambda a, b: a - b, train_state.params, train_state.params_init)
+        weight_diff = tree_l2(diff)
+
+        metrics |= {
+            "opt/weight_mag": param_norm,
+            "opt/weight_diff_from_init": weight_diff,
+        }
+
+        # Flatten rollout arrays: (T, B) -> (T*B,)
+        v = values.reshape(-1)
+        t = targets.reshape(-1)
+        a = advantages.reshape(-1)
+
+        # Explained variance for value function
+        vf_var = jnp.var(t)
+        vf_explained_var = 1.0 - jnp.var(t - v) / (vf_var + 1e-8)
+
+        metrics |= {
+            "vf/explained_variance": vf_explained_var,
+            "vf/target_mean": jnp.mean(t),
+            "vf/target_std": jnp.std(t),
+
+            "adv/mean": jnp.mean(a),
+            "adv/std": jnp.std(a),
+            "adv/abs_mean": jnp.mean(jnp.abs(a)),
+            "adv/p95_abs": jnp.quantile(jnp.abs(a), 0.95),
+            }
+        
+        metrics |= compute_repr_metrics_from_rollout(reprs)
         return metrics
 
     # Setup the environment.
@@ -587,6 +890,7 @@ def main(config=None):
             dr_last_rollout_batch=pholder_rollout_batch,
             replay_last_rollout_batch=pholder_rollout_batch,
             mutation_last_rollout_batch=pholder_rollout_batch,
+            params_init=network_params,
         )
 
         if config["load_from_checkpoint"] != None:
@@ -635,6 +939,7 @@ def main(config=None):
                     targets,
                     losses,
                     grads,
+                    reprs,
                     rollout_states,
                 ),
             ) = sample_trajectories_and_learn(
@@ -655,7 +960,9 @@ def main(config=None):
             rng, _rng = jax.random.split(rng)
             metrics = {
                 "update_state": UpdateState.DR,
-            } | get_all_metrics(_rng, losses, info, init_env_state, init_obs, dones, grads, all_ued_scores, new_levels)
+            } | get_all_metrics(_rng, losses, info, init_env_state, init_obs, dones, grads, all_ued_scores, new_levels, train_state,
+                                values, targets, advantages, reprs
+                                )
 
             train_state = train_state.replace(
                 sampler=sampler,
@@ -696,6 +1003,7 @@ def main(config=None):
                     targets,
                     losses,
                     grads,
+                    reprs,
                     rollout_states,
                 ),
             ) = sample_trajectories_and_learn(
@@ -720,7 +1028,9 @@ def main(config=None):
             rng, _rng = jax.random.split(rng)
             metrics = {
                 "update_state": UpdateState.REPLAY,
-            } | get_all_metrics(_rng, losses, info, init_env_state, init_obs, dones, grads, all_ued_scores, levels)
+            } | get_all_metrics(_rng, losses, info, init_env_state, init_obs, dones, grads, all_ued_scores, levels, train_state,
+                                values, targets, advantages, reprs
+                                )
             train_state = train_state.replace(
                 sampler=sampler,
                 update_state=UpdateState.REPLAY,
@@ -765,6 +1075,7 @@ def main(config=None):
                     targets,
                     losses,
                     grads,
+                    reprs,
                     rollout_states,
                 ),
             ) = sample_trajectories_and_learn(
@@ -786,7 +1097,8 @@ def main(config=None):
 
             rng, _rng = jax.random.split(rng)
             metrics = {"update_state": UpdateState.MUTATE,} | get_all_metrics(
-                _rng, losses, info, init_env_state, init_obs, dones, grads, all_ued_scores, child_levels
+                _rng, losses, info, init_env_state, init_obs, dones, grads, all_ued_scores, child_levels, train_state,
+                values, targets, advantages, reprs
             )
 
             train_state = train_state.replace(
@@ -1080,7 +1392,8 @@ def main(config=None):
 
     train_state = create_train_state(rng_init)
     runner_state = (rng_train, train_state)
-
+    
+    #import pdb; pdb.set_trace()
     runner_state, metrics = jax.lax.scan(
         train_eval_and_checkpoint_step,
         runner_state,

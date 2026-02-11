@@ -36,6 +36,7 @@ def make_network_from_config(env, env_params, config, network_kws={}):
     if obs_type == ObservationType.SYMBOLIC_FLAT_PADDED or (
         obs_type == ObservationType.SYMBOLIC_ENTITY and config["permutation_invariant_mlp"]
     ):
+        print("Using Permutation Invariant Actor-Critic network")
         network = ActorCriticPermutationInvariantSymbolicRNN(
             action_dim=action_dim,
             fc_layer_width=config["fc_layer_width"],
@@ -50,6 +51,7 @@ def make_network_from_config(env, env_params, config, network_kws={}):
             **network_kws,
         )
     elif obs_type == ObservationType.SYMBOLIC_ENTITY:
+        print("Using Transformer-based Actor-Critic network")
         network = ActorCriticTransformer(
             action_dim=action_dim,
             fc_layer_width=config["fc_layer_width"],
@@ -65,6 +67,7 @@ def make_network_from_config(env, env_params, config, network_kws={}):
             **network_kws,
         )
     else:
+        print(f"Using standard Actor-Critic network for obs type {obs_type}")
         network = cls_to_use(
             action_dim,
             fc_layer_width=config["fc_layer_width"],
@@ -73,5 +76,4 @@ def make_network_from_config(env, env_params, config, network_kws={}):
             action_mode=action_mode,
             **network_kws,
         )
-
     return network

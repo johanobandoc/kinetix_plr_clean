@@ -54,13 +54,20 @@ class GeneralActorCriticRNN(nn.Module):
     # Given an embedding, return the action/values, since this is shared across all models.
     @nn.compact
     def __call__(self, hidden, obs, embedding, dones, activation):
+        reprs = {}
 
         if self.add_generator_embedding:
             raise NotImplementedError()
+        
+        # ---- post-transformer pooled embedding (pre-RNN) ----
+        reprs["repr/post_transformer"] = embedding
 
         if self.recurrent:
             rnn_in = (embedding, dones)
             hidden, embedding = ScannedRNN()(hidden, rnn_in)
+
+        # ---- post-RNN embedding (pre-MLP) ----
+        reprs["repr/post_rnn"] = embedding
 
         actor_mean = embedding
         critic = embedding
@@ -79,6 +86,10 @@ class GeneralActorCriticRNN(nn.Module):
                 bias_init=constant(0.0),
             )(critic)
             critic = activation(critic)
+
+        # ---- post-MLP torso features ----
+        reprs["repr/actor_mlp"] = actor_mean
+        reprs["repr/critic_mlp"] = critic
 
         actor_mean_last = actor_mean
         actor_mean = nn.Dense(self.action_dim, kernel_init=orthogonal(0.01), bias_init=constant(0.0))(actor_mean)
@@ -101,7 +112,7 @@ class GeneralActorCriticRNN(nn.Module):
             pi = HybridActionDistribution(actor_mean, actor_mean_continuous, actor_mean_sigma)
 
         critic = nn.Dense(1, kernel_init=orthogonal(1.0), bias_init=constant(0.0))(critic)
-        return hidden, pi, jnp.squeeze(critic, axis=-1)
+        return hidden, pi, jnp.squeeze(critic, axis=-1), reprs
 
 
 class ActorCriticPixelsRNN(nn.Module):

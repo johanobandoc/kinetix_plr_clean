@@ -12,6 +12,8 @@ from flax.training.train_state import TrainState
 from gymnax import EnvParams, EnvState
 from gymnax.environments.environment import Environment
 from kinetix.models.actor_critic import ScannedRNN
+import optax
+
 
 Observation = typing.Any
 
@@ -50,7 +52,9 @@ def evaluate_rnn(  # from jaxued
         rng, rng_action, rng_step = jax.random.split(rng, 3)
 
         x = jax.tree.map(lambda x: x[None, ...], (obs, done))
-        hstate, pi, _ = train_state.apply_fn(train_state.params, hstate, x)
+        #hstate, pi, _ = train_state.apply_fn(train_state.params, hstate, x)
+        hstate, pi, _, _reprs = train_state.apply_fn(train_state.params, hstate, x)
+
         action = pi.sample(seed=rng_action).squeeze(0)
 
         obs, next_state, reward, done, info = jax.vmap(env.step, in_axes=(0, 0, 0, None, 0))(
@@ -217,17 +221,23 @@ def sample_trajectories_rnn(
         rng, rng_action, rng_step = jax.random.split(rng, 3)
 
         x = jax.tree.map(lambda x: x[None, ...], (obs, last_done))
-        hstate, pi, value = train_state.apply_fn(train_state.params, hstate, x)
+        #hstate, pi, value = train_state.apply_fn(train_state.params, hstate, x)
+        hstate, pi, value, reprs = train_state.apply_fn(train_state.params, hstate, x)
+
+
         action = pi.sample(seed=rng_action)
         log_prob = pi.log_prob(action)
         value, action, log_prob = jax.tree.map(lambda x: x.squeeze(0), (value, action, log_prob))
+
+        # squeeze reprs time dim too (since x had leading time=1)
+        reprs = jax.tree.map(lambda z: z.squeeze(0), reprs)  # now (B,D) tensors
 
         next_obs, env_state, reward, done, info = jax.vmap(env.step, in_axes=(0, 0, 0, None, 0))(
             jax.random.split(rng_step, num_envs), env_state, action, env_params, init_env_state
         )
 
         carry = (rng, train_state, hstate, next_obs, env_state, done)
-        step = (obs, action, reward, done, log_prob, value, info)
+        step = (obs, action, reward, done, log_prob, value, info, reprs)
         if return_states:
             step += (prev_state,)
         return carry, step
@@ -247,7 +257,7 @@ def sample_trajectories_rnn(
     )
 
     x = jax.tree.map(lambda x: x[None, ...], (last_obs, last_done))
-    _, _, last_value = train_state.apply_fn(train_state.params, hstate, x)
+    _, _, last_value, _ = train_state.apply_fn(train_state.params, hstate, x)
 
     my_obs = traj[0]
     rew = traj[2]
@@ -297,11 +307,27 @@ def update_actor_critic_rnn(
             init_hstate, obs, actions, last_dones, log_probs, values, targets, advantages = minibatch
 
             def loss_fn(params):
-                _, pi, values_pred = train_state.apply_fn(params, init_hstate, (obs, last_dones))
+                # _, pi, values_pred = train_state.apply_fn(params, init_hstate, (obs, last_dones))
+                _, pi, values_pred, _ = train_state.apply_fn(params, init_hstate, (obs, last_dones))
+
                 log_probs_pred = pi.log_prob(actions)
                 entropy = pi.entropy().mean()
 
                 ratio = jnp.exp(log_probs_pred - log_probs)
+
+                # @johan added.
+                approx_kl = jnp.mean(log_probs - log_probs_pred)  # standard PPO approx KL
+                clip_low, clip_high = 1.0 - clip_eps, 1.0 + clip_eps
+                clip_frac = jnp.mean((ratio < clip_low) | (ratio > clip_high))
+
+                ratio_mean = jnp.mean(ratio)
+                ratio_p95  = jnp.quantile(ratio, 0.95)
+
+                # trust-region violation proxy (simple + stable)
+                excess_high = jnp.mean(jnp.maximum(0.0, ratio - clip_high))
+                excess_low  = jnp.mean(jnp.maximum(0.0, clip_low - ratio))
+                excess_ratio = excess_high / (excess_low + 1e-8)
+
                 A = (advantages - advantages.mean()) / (advantages.std() + 1e-8)
                 l_clip = (-jnp.minimum(ratio * A, jnp.clip(ratio, 1 - clip_eps, 1 + clip_eps) * A)).mean()
 
@@ -310,16 +336,32 @@ def update_actor_critic_rnn(
 
                 loss = l_clip + critic_coeff * l_vf - entropy_coeff * entropy
 
-                return loss, (l_vf, l_clip, entropy)
+                #return loss, (l_vf, l_clip, entropy)
+                return loss, (l_vf, l_clip, entropy, approx_kl, clip_frac, ratio_mean, ratio_p95, excess_ratio)
 
+
+            # @johan added
             grad_fn = jax.value_and_grad(loss_fn, has_aux=True)
-            loss, grads = grad_fn(train_state.params)
-            if update_grad:
-                train_state = train_state.apply_gradients(grads=grads)
+            (loss, aux), grads = grad_fn(train_state.params)  # <-- FIX #1
             grad_norm = jnp.linalg.norm(
-                jnp.concatenate(jax.tree.map(lambda x: x.flatten(), jax.tree_util.tree_flatten(grads)[0]))
+                jnp.concatenate([x.reshape(-1) for x in jax.tree_util.tree_leaves(grads)])
             )
-            return train_state, (loss, grad_norm)
+            param_norm = optax.global_norm(train_state.params)
+
+            if update_grad:
+                updates, new_opt_state = train_state.tx.update(grads, train_state.opt_state, train_state.params)
+                update_norm = optax.global_norm(updates)
+                new_params = optax.apply_updates(train_state.params, updates)
+                train_state = train_state.replace(
+                    step=train_state.step + 1,
+                    params=new_params,
+                    opt_state=new_opt_state,
+                )
+            else:
+                update_norm = jnp.array(0.0, dtype=jnp.float32)
+
+            update_to_param = update_norm / (param_norm + 1e-8)
+            return train_state, (loss, aux, grad_norm, param_norm, update_norm, update_to_param)
 
         rng, train_state = carry
         rng, rng_perm = jax.random.split(rng)
@@ -336,8 +378,11 @@ def update_actor_critic_rnn(
                 batch,
             ),
         )
-        train_state, (losses, grads) = jax.lax.scan(update_minibatch, train_state, minibatches)
-        return (rng, train_state), (losses, grads)
+
+        train_state, (loss, aux, grad_norm, param_norm, update_norm, update_to_param) = jax.lax.scan(
+            update_minibatch, train_state, minibatches
+        )
+        return (rng, train_state), (loss, aux, grad_norm, param_norm, update_norm, update_to_param)
 
     return jax.lax.scan(update_epoch, (rng, train_state), None, n_epochs)
 
@@ -415,11 +460,14 @@ def sample_trajectories_and_learn(
             states = traj[-1]
             traj = traj[:-1]
 
-        (obs, actions, rewards, dones, log_probs, values, info) = traj
+        #(obs, actions, rewards, dones, log_probs, values, info) = traj
+        (obs, actions, rewards, dones, log_probs, values, info, reprs) = traj
+
         advantages, targets = compute_gae(config["gamma"], config["gae_lambda"], last_value, values, rewards, dones)
 
         # Update the policy using trajectories collected from replay levels
-        (rng, train_state), (losses, grads) = update_actor_critic_rnn(
+        #(rng, train_state), (losses, grads, grad_norm, param_norm, update_norm, update_to_param) = update_actor_critic_rnn(
+        (rng, train_state), (loss, aux, grad_norm, param_norm, update_norm, update_to_param) = update_actor_critic_rnn(
             rng,
             train_state,
             init_hstate,
@@ -434,7 +482,10 @@ def sample_trajectories_and_learn(
             update_grad=update_grad,
         )
         new_carry = (rng, train_state, new_hstate, last_obs, last_env_state)
-        step = (obs, actions, rewards, dones, log_probs, values, info, advantages, targets, losses, grads)
+        losses = (loss, aux)
+        opt_metrics = (grad_norm, param_norm, update_norm, update_to_param)
+        step = (obs, actions, rewards, dones, log_probs, values, info, advantages, targets, losses, opt_metrics, reprs)
+
         if return_states:
             step += (states,)
         return new_carry, step
